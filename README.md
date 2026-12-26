@@ -1,79 +1,81 @@
-# ISEC6000 - Hardened Jenkins & Docker-in-Docker CI/CD Infrastructure
+# Jenkins in Docker, set up for safer builds
 
-This repository contains the Infrastructure-as-Code (IaC) configuration used to provision a containerized, security-hardened Jenkins continuous integration environment. It runs a custom Jenkins LTS controller paired with an isolated Docker-in-Docker (DinD) sidecar engine to execute continuous delivery pipelines safely.
+[![Verify](https://github.com/AzwadBhuiyan/ISEC6000-Jenkins-Docker/actions/workflows/verify.yml/badge.svg)](https://github.com/AzwadBhuiyan/ISEC6000-Jenkins-Docker/actions/workflows/verify.yml)
 
-The architecture separates the build automation platform from the underlying host system, ensuring build workloads cannot modify host resources or access sensitive host processes.
+A Jenkins server that builds and tests containers without being handed control of the computer it runs on. One command starts it. I made it for the unit ISEC6000 at Curtin University, together with the [pipeline that runs on it](https://github.com/AzwadBhuiyan/aws-elastic-beanstalk-express-js-sample).
 
----
+## The problem it solves
 
-## Architecture & Security Design
+A Jenkins container needs a Docker engine to build images. The usual shortcut is to share the host's Docker socket (`/var/run/docker.sock`) with it. Whoever controls that socket controls the host, so one bad plugin or build script is enough to take over the machine.
 
-### 1. Isolated Docker-in-Docker Sidecar
-Standard CI setups frequently mount the host Docker socket (`/var/run/docker.sock`) into containers to enable image builds, which grants root-equivalent control over the host daemon. 
+Here, Jenkins gets its own Docker engine in a second container instead, and has to prove who it is before it may use it.
 
-To eliminate this privilege escalation risk:
-- Jenkins runs as an unprivileged client that offloads all container build commands to a dedicated `docker:dind` sidecar service.
-- The sidecar runs within an internal Docker network (`jenkins-net`), preventing exposure of Docker APIs to the public network or local host interface.
-
-### 2. Mutual TLS (mTLS) Authentication
-Communication between the Jenkins controller and the DinD daemon is encrypted and authenticated using mutual TLS over TCP port 2376 (`DOCKER_TLS_VERIFY=1`). DinD generates and verifies unique client/server certificates mounted via dedicated volumes, ensuring that only the authorized Jenkins instance can issue Docker daemon instructions.
-
-### 3. Least Privilege & Non-Root Execution
-The Jenkins controller container is built on top of `jenkins/jenkins:lts` and runs strictly under the unprivileged `jenkins` system account (`uid=1000`, `gid=1000`). Dropping root execution reduces the impact of potential remote code execution vulnerabilities or plugin compromise.
-
-### 4. Persistent Volume Management
-Named volumes isolate build data and cryptographic keys:
-- `jenkins-data`: Persists jobs, build history, plugin configurations, and encrypted credential stores across container restarts.
-- `jenkins-certs`: Shares client certificates between the sidecar and controller with read-only access on the client container.
-
----
-
-## Repository Structure
-
-```text
-.
-├── Dockerfile          # Custom Jenkins LTS image with Docker CLI client and non-root user setup
-├── docker-compose.yml  # Multi-container orchestration, mTLS environment variables, and network definitions
-└── README.md           # Technical documentation and deployment guidelines
+```mermaid
+flowchart LR
+    you[Your browser] -->|127.0.0.1:8080 only| jenkins
+    subgraph net[Private Docker network]
+        jenkins[Jenkins<br/>normal user, uid 1000] -->|port 2376, both sides<br/>show a certificate| dind[Separate Docker engine]
+        dind --> builds[Build containers]
+    end
 ```
 
----
+## What is protected, and how it is checked
 
-## Deployment & Verification
+[`verify.sh`](verify.sh) tests these settings on the running system. GitHub runs it on every push.
 
-### Prerequisites
-- Docker Engine 24+ and Docker Compose v2
-- Open ports: `127.0.0.1:8080` (Jenkins Web UI)
+| Setting | Why |
+|---|---|
+| The host's Docker socket is not shared | A build cannot start or change containers on the host |
+| Jenkins runs as uid 1000, not root, and is not privileged | A break-in through a plugin starts with fewer rights |
+| Mutual TLS between Jenkins and the Docker engine | A client without a certificate is refused. The test tries it |
+| Certificates are mounted read-only | Jenkins can use them but not replace them |
+| The web page is published on `127.0.0.1` only | Other computers cannot reach the login page |
+| The Docker API is not published at all | It exists only inside the private network |
 
-### 1. Start the Environment
-Run the services in detached mode:
+A second job goes further: it installs the plugins, gives this Jenkins the [real pipeline](https://github.com/AzwadBhuiyan/aws-elastic-beanstalk-express-js-sample/blob/main/Jenkinsfile), and waits until it has tested, scanned and built the app.
+
+## Start it
+
+You need Docker Engine 24 or later with Compose.
+
 ```bash
-docker compose up -d
+git clone https://github.com/AzwadBhuiyan/ISEC6000-Jenkins-Docker.git
+cd ISEC6000-Jenkins-Docker
+docker compose up -d --build --wait
+bash verify.sh
 ```
 
-### 2. Verify Services & Network Status
-Check that both services are healthy and operating on the bridge network:
+Open <http://127.0.0.1:8080>. The first login asks for this password:
+
 ```bash
-docker compose ps
-docker volume ls | grep isec6000
+docker exec jenkins-controller cat /var/jenkins_home/secrets/initialAdminPassword
 ```
 
-### 3. Verify Non-Root User & mTLS
-Confirm that the Jenkins controller is running as non-root and communicating securely with the DinD daemon:
-```bash
-docker exec jenkins-controller whoami && docker exec jenkins-controller id
-docker exec jenkins-controller docker version
-```
+**To run the pipeline:** install the plugins *Pipeline*, *Docker Pipeline*, *Git* and *Workspace Cleanup*. Create a Pipeline job that reads the `Jenkinsfile` from the app's repository. To publish the image, add your Docker Hub login as a credential with the ID `docker-hub-credentials`.
 
-### 4. Access Jenkins
-Navigate to `http://127.0.0.1:8080` in your browser. The initial administrator setup key can be retrieved from the controller logs:
-```bash
-docker logs jenkins-controller 2>&1 | grep -A 2 "initialAdminPassword"
-```
+Stop with `docker compose down`. Add `-v` to delete the stored jobs and certificates as well.
 
----
+## Limits
 
-## Integrated Application Pipeline
-This runner infrastructure is paired with an Express.js application pipeline configured here:
-- **Application Repository**: [AzwadBhuiyan/aws-elastic-beanstalk-express-js-sample](https://github.com/AzwadBhuiyan/aws-elastic-beanstalk-express-js-sample)
-- **Target Registry**: [azwadhq/isec6000-node-app](https://hub.docker.com/r/azwadhq/isec6000-node-app)
+I first described this setup as fully isolated from the host. That was too strong, and these are the trade-offs:
+
+- **Docker-in-Docker needs a privileged container.** The host's socket is out of reach, but a build that breaks out of the inner engine is in a container with [full access to the host](https://hub.docker.com/_/docker). For builds you do not trust, use a separate virtual machine or a rootless builder.
+- **Builds run on the Jenkins controller itself.** Fine for one person. A team should add separate build agents.
+- **The Docker engine can read the Jenkins home folder,** because both need the workspace. Stored credentials are encrypted, but the key is in the same folder.
+- **Traffic to the web page is plain HTTP.** That is acceptable on `127.0.0.1`. Anywhere else, put a reverse proxy with TLS in front.
+
+## Files
+
+| File | Job |
+|---|---|
+| `Dockerfile` | Jenkins LTS on Java 21, plus the Docker command line client |
+| `docker-compose.yml` | Both containers, the private network, volumes and health checks |
+| `verify.sh` | 11 checks of the security settings |
+| `tests/` | Runs the real pipeline end to end, without publishing |
+
+## Updated in December 2026
+
+- Java 17 to Java 21, because new Jenkins releases no longer support 17.
+- Health checks, so that Jenkins starts only when its Docker engine is ready.
+- Closed port 50000. It is for remote build agents, and there are none.
+- The automated checks above.
