@@ -1,0 +1,30 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  stack:
+    name: Build, start and check the stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start
+        run: docker compose up -d --build --wait --wait-timeout 300
+      - name: Check the security settings
+        run: bash verify.sh
+      - name: Versions
+        run: |
+          docker exec jenkins-controller java -version
+          docker exec jenkins-controller docker version
+      - name: Logs
+        if: failure()
+        run: docker compose logs --tail 100
