@@ -1,0 +1,5 @@
+# Only for the automated test: starts Jenkins without the setup wizard and without a login
+services:
+  jenkins-controller:
+    environment:
+      JAVA_OPTS: -Djenkins.install.runSetupWizard=false
