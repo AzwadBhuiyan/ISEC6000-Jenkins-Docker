@@ -7,8 +7,8 @@ on:
 permissions: {}
 
 jobs:
-  stack:
-    name: Build, start and check the stack
+  security:
+    name: Security settings
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -21,10 +21,26 @@ jobs:
         run: docker compose up -d --build --wait --wait-timeout 300
       - name: Check the security settings
         run: bash verify.sh
-      - name: Versions
-        run: |
-          docker exec jenkins-controller java -version
-          docker exec jenkins-controller docker version
+      - name: Logs
+        if: failure()
+        run: docker compose logs --tail 100
+
+  pipeline:
+    name: Real pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      COMPOSE_FILE: docker-compose.yml:tests/docker-compose.test.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start
+        run: docker compose up -d --build --wait --wait-timeout 300
+      - name: Let Jenkins test, scan and build the sample app
+        run: bash tests/run-pipeline.sh
       - name: Logs
         if: failure()
         run: docker compose logs --tail 100
